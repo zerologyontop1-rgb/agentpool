@@ -1,6 +1,6 @@
 # agent-pool
 
-A Claude Code mod that keeps a live count of running agents above the message box, with a second tab that lists what each agent is working on.
+A Claude Code mod that keeps a live count of running agents above the message box, with a second tab that lists what each running agent is working on.
 
 ```
 AGENT POOL: 3/50 in use | 47 free
@@ -34,7 +34,9 @@ Status: Working
 - Tasks come from the agents' labels. The part before a colon is the task, so `Landscaping: placing trees` and `Landscaping: shaping terrain` share a card. A label that starts with a step, such as `review:login`, goes under its workflow's name.
 - Agents doing the same job under unrelated labels get separate cards.
 - An agent moves to another task when Claude sends it a message whose first line names one: `Lighting: porch lights` for a task already listed, or `Task: lighting` for any.
-- Finished agents stay listed as Done, and stopped ones as "Failed (stopped)". Neither counts as working.
+- Only agents running right now are listed. One that finishes, fails or is stopped disappears, and a task's card goes with its last agent.
+- An agent paused for your approval, or held on work of its own, stays listed as Waiting.
+- A task keeps its number while it is active. Numbers are not reused, so a job that starts again later gets a new one.
 
 ## Install
 

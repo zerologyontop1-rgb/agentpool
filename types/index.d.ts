@@ -14,10 +14,10 @@ export type Group = { id: string; label: string; rows: Row[] }
 
 export type Pool = { count: number; groups: Group[]; now: number }
 
-/** `stopped` was cut short; `idle` is between tasks, waiting for a message. */
-export type AgentState = 'working' | 'waiting' | 'idle' | 'failed' | 'stopped' | 'done'
+/** `waiting` is started but held: on a person's answer, or on work of its own. */
+export type AgentState = 'working' | 'waiting'
 
-/** One agent on the AgentList, kept after it ends. */
+/** One running agent on the AgentList. */
 export type BoardAgent = {
   id: string
   /** The number of the one task it is on. */
@@ -29,7 +29,7 @@ export type BoardAgent = {
 }
 
 export type BoardTask = {
-  /** Never changed and never given to another task. */
+  /** Kept while the task is active, and never given to another. */
   number: number
   /** What makes two jobs the same one. */
   key: string

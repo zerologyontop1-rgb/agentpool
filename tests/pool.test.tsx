@@ -433,24 +433,107 @@ describe('agent list', () => {
     ])
   })
 
-  test('4. a finished and a failed agent change status and stop counting', async ($, on) => {
+  test('one of two agents finishes: it goes and the count drops to 1', async ($, on) => {
+    const w = await engine($, on, LIST)
+    await w.spawn('a', { description: 'Landscaping: placing trees' })
+    await w.spawn('b', { description: 'Landscaping: shaping terrain' })
+    await w.end('a')
+    expect(await headOf(w)).toEqual([
+      '1 active task | 1 agent working',
+      '▾ #1  Task: Landscaping',
+      'Agents assigned: 1',
+      'Status: Working',
+      '- Agent B: shaping terrain',
+    ])
+  })
+
+  test('the last agent of a task finishes: the card goes', async ($, on) => {
     const w = await engine($, on, LIST)
     await w.spawn('a', { description: 'Alpha: one' })
     await w.spawn('b', { description: 'Beta: one' })
-    await w.spawn('c', { description: 'Gamma: one' })
     await w.end('a')
-    await w.end('b', 'failed')
-    const all = await headOf(w)
-    expect(all[0]).toBe('1 active task | 1 agent working')
-    // Working, then Failed, then Done.
-    expect(all.filter((l: string) => /Task:|Status:/.test(l))).toEqual([
-      '▾ #3  Task: Gamma', 'Status: Working',
-      '▾ #2  Task: Beta', 'Status: Failed',
-      '▾ #1  Task: Alpha', 'Status: Done',
-    ])
+    expect((await w.lines()).join('|')).not.toContain('Alpha')
+    expect((await w.lines())[0]).toBe('1 active task | 1 agent working')
+    await w.end('b')
+    expect(await w.lines()).toEqual(['0 active tasks | 0 agents working', 'No agents running'])
+  })
+
+  test('a failed or cancelled agent goes at once', async ($, on) => {
+    const w = await engine($, on, LIST)
+    await w.spawn('a', { description: 'Alpha: one' })
+    await w.spawn('b', { description: 'Alpha: two' })
+    await w.spawn('c', { description: 'Alpha: three' })
+    await w.end('a', 'failed')
+    expect((await w.lines()).join('|')).not.toContain('one')
+    expect((await w.lines()).join('|')).toContain('Agents assigned: 2')
+    await w.end('b', 'killed')
+    expect((await w.lines()).join('|')).not.toContain('two')
+    // Stopped with no end event heard: gone by the next look.
     await w.end('c', 'killed', false)
     await w.clock.advance(1000)
-    expect((await w.lines()).join('|')).toContain('Failed (stopped)')
+    expect(await w.lines()).toEqual(['0 active tasks | 0 agents working', 'No agents running'])
+  })
+
+  test('an agent waiting for approval stays, as Waiting, until it is answered', async ($, on) => {
+    // The engine asks about each call, and the answer comes when the test says.
+    const asked: ((answer: any) => void)[] = []
+    on('tool.check', () => ({ decision: 'ask' }))
+    on('classic.PermissionRequest', () => new Promise<any>(done => asked.push(done)))
+    const w = await engine($, on, LIST)
+    await w.spawn('a', { description: 'Alpha: one' })
+    await w.spawn('b', { description: 'Beta: one' })
+    for (const behavior of ['allow', 'deny']) {
+      const call = $.tool.call({
+        tool: 'Bash', command: 'ls', agentId: 'a', tool_use_id: `c-${behavior}`,
+      } as any)
+      await w.clock.settle()
+      expect(asked).toHaveLength(1)
+      expect(await headOf(w)).toEqual([
+        '2 active tasks | 2 agents working (1 waiting)',
+        '▾ #2  Task: Beta', 'Agents assigned: 1', 'Status: Working', '- Agent A: one',
+        '▾ #1  Task: Alpha', 'Agents assigned: 1', 'Status: Waiting', '- Agent A: one',
+      ])
+      // The pool says what it always said.
+      await w.ui.press({ key: 'tab-pool' })
+      expect((await w.lines()).join('|')).not.toContain('waiting')
+      await w.ui.press({ key: 'tab-list' })
+      asked.pop()!({ decision: { behavior } })
+      const { isError } = await call as any
+      expect(isError === true).toBe(behavior === 'deny')
+      await w.clock.settle()
+      expect((await w.lines())[0]).toBe('2 active tasks | 2 agents working')
+    }
+  })
+
+  test('an agent held on work of its own is Waiting too', async ($, on) => {
+    const w = await engine($, on, LIST)
+    await w.spawn('a', { description: 'Alpha: one' })
+    w.world.agents = w.world.agents.map((one: any) => ({ ...one, status: 'waiting' }))
+    await w.clock.advance(1000)
+    expect((await w.lines())[0]).toBe('1 active task | 1 agent working (1 waiting)')
+    expect(await w.lines()).toContain('Status: Waiting')
+  })
+
+  test('a reload brings back only what still runs, under its number', async ($, on) => {
+    const w = await engine($, on, LIST)
+    await w.spawn('a', { description: 'Alpha: one' })
+    await w.spawn('b', { description: 'Beta: one' })
+    await w.spawn('c', { description: 'Beta: two' })
+    // They end while nobody listens.
+    w.world.agents = w.world.agents.filter((one: any) => one.id === 'c')
+    await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+    const first = (await w.lines()).join('|')
+    expect(first).not.toContain('Alpha')
+    expect(first).not.toContain('one')
+    await w.clock.settle()
+    expect(await headOf(w)).toEqual([
+      '1 active task | 1 agent working',
+      '▾ #2  Task: Beta', 'Agents assigned: 1', 'Status: Working', '- Agent B: two',
+    ])
+    w.world.agents = []
+    await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+    await w.clock.settle()
+    expect(await w.lines()).toEqual(['0 active tasks | 0 agents working', 'No agents running'])
   })
 
   test('5. no agents shows the empty message', async ($, on) => {
@@ -483,16 +566,32 @@ describe('agent list', () => {
     expect((await w.lines()).join('|')).toContain('Agent A')
   })
 
-  test('numbers are not reused, and undescribed agents are numbered', async ($, on) => {
+  test('a number is kept while its task is active and never given again', async ($, on) => {
     const w = await engine($, on, LIST)
+    const titles = async () => (await w.lines()).filter((l: string) => l.includes('Task:'))
     await w.spawn('a', { description: 'Alpha: one' })
-    await w.end('a')
     await w.spawn('w1', { description: '', workflow: { runId: 'wf_1', agentIndex: 1 } })
     await w.spawn('b', { description: 'Alpha: two' })
+    await w.end('a')
+    expect(await titles()).toEqual(['▾ #1  Task: Alpha', '▾ #2  Task: Unlabeled task 2'])
+    await w.end('b')
+    await w.spawn('c', { description: 'Alpha: three' })
+    expect(await titles()).toEqual(['▾ #2  Task: Unlabeled task 2', '▾ #3  Task: Alpha'])
+  })
+
+  test('an agent that was moved and is resumed is still on its new task', async ($, on) => {
+    const w = await engine($, on, LIST)
+    await w.spawn('a', { description: 'Alpha: one' })
+    await w.spawn('b', { description: 'Beta: one' })
+    await $.tool.call({ tool: 'SendMessage', tool_use_id: 'm', to: 'a', message: 'Beta: two' } as any)
+    await w.clock.settle()
+    await w.end('a')
+    w.world.agents = w.world.agents.map((one: any) => ({ ...one, status: 'running' }))
+    await $.turn.start({ turnId: 'again', text: 'p', agentId: 'a' })
+    await w.clock.settle()
     const all = (await w.lines()).join('|')
-    expect(all).toContain('#2  Task: Unlabeled task 2')
-    expect(all).toContain('#1  Task: Alpha')
-    expect(all).not.toContain('#3')
+    expect(all).not.toContain('Alpha')
+    expect(all).toContain('Agents assigned: 2')
   })
 
   test('workflow agents get cards from their labels, or their workflow', async ($, on) => {
@@ -508,23 +607,22 @@ describe('agent list', () => {
     const all = await headOf(w)
     expect(all[0]).toBe('2 active tasks | 2 agents working')
     expect(all.slice(1)).toEqual([
-      '▾ #1  Task: Header', 'Agents assigned: 2', 'Status: Working',
-      '- Agent A: do', '- Agent B: check',
+      '▾ #1  Task: Header', 'Agents assigned: 1', 'Status: Working',
+      '- Agent B: check',
       '▾ #3  Task: Nightly check', 'Agents assigned: 1', 'Status: Working',
       '- Agent A: review:login',
-      '▾ #2  Task: Footer', 'Agents assigned: 1', 'Status: Done', '- Agent A: do',
     ])
     await w.ui.press({ key: 'tab-pool' })
     expect((await w.main())?.text).toContain('2/50')
   })
 
-  test('idle agents go to the bottom and are not counted', async ($, on) => {
+  test('an agent between turns is not running, so it is not listed', async ($, on) => {
     const w = await engine($, on, LIST)
     await w.spawn('a', { description: 'Alpha: one' })
     w.world.agents = [...w.world.agents, agent('i', { status: 'idle' })]
     await w.clock.advance(1000)
-    expect((await w.lines()).slice(-3)).toEqual(['Idle (1)', '- job i', ' · Idle'])
     expect((await w.lines())[0]).toBe('1 active task | 1 agent working')
+    expect((await w.lines()).join('|')).not.toContain('job i')
   })
 
   test('the last tab is remembered and draws on every surface', async ($, on) => {

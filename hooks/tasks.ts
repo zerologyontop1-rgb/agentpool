@@ -10,13 +10,13 @@ export type Seen = {
   run?: string
   parentId?: string
   startedAt: number
-  state: 'working' | 'waiting' | 'idle'
+  state: AgentState
 }
 
 export type Card = {
   number: number
   name: string
-  status: 'Working' | 'Waiting' | 'Failed' | 'Done'
+  status: 'Working' | 'Waiting'
   agents: BoardAgent[]
 }
 
@@ -34,8 +34,6 @@ const wordsOf = (text: string): string[] => text.split(/\s+/).filter(Boolean)
 const bare = (word: string): string => word.toLowerCase().replace(/[^\p{L}\p{N}]/gu, '')
 const keyOf = (job: string): string =>
   job.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim()
-const isLive = (state: AgentState): boolean =>
-  state === 'working' || state === 'waiting' || state === 'idle'
 
 /** Splits a label into the task it names, if it names one, and the rest. */
 const split = (label: string): { head: string; rest: string } | undefined => {
@@ -103,7 +101,7 @@ export const letterOf = (index: number): string =>
 /** What a message to an agent says of a new task, when it says it. */
 export const taskInMessage = (message: string, board: Board): string | undefined => {
   const first = message.trim().split('\n')[0]!.trim()
-  const said = /^task:\s*(\S.*)$/i.exec(first)?.[1]
+  const said = /^task:\s*(.*[\p{L}\p{N}].*)$/iu.exec(first)?.[1]
   if (said) return said
   const head = split(first)?.head
 
@@ -111,19 +109,23 @@ export const taskInMessage = (message: string, board: Board): string | undefined
 }
 
 /**
- * The board after one look at the engine: `seen` are the agents alive now,
- * `endOf` says how one that no longer is ended, `moves` gives a new label to an
- * agent that was handed another task.
+ * The board after one look at the engine: `seen` are the agents running now,
+ * and what is not among them is dropped, a task with its last agent. `moves`
+ * gives a new label to an agent that was handed another task.
  */
 export const advance = (
   board: Board,
   seen: readonly Seen[],
-  endOf: (id: string) => AgentState,
   moves: ReadonlyMap<string, string>,
 ): Board => {
   let { nextNumber } = board
-  const tasks = board.tasks.map(one => ({ ...one }))
-  const agents = new Map(board.agents.map(one => [one.id, { ...one }]))
+  const running = new Set(seen.map(one => one.id))
+  const tasks = board.tasks
+    .filter(task => board.agents.some(one => one.task === task.number && running.has(one.id)))
+    .map(one => ({ ...one }))
+  const agents = new Map(
+    board.agents.filter(one => running.has(one.id)).map(one => [one.id, { ...one }]),
+  )
 
   const taskFor = (job: string): BoardTask => {
     const key = keyOf(job)
@@ -152,7 +154,6 @@ export const advance = (
     return { task: taskFor(job), doing: doing || 'no description' }
   }
 
-  const alive = new Set(seen.map(one => one.id))
   for (const one of [...seen].sort((a, b) => a.startedAt - b.startedAt)) {
     const known = agents.get(one.id)
     // Once on a task an agent stays on it until it is given another.
@@ -170,48 +171,29 @@ export const advance = (
       state: one.state,
     })
   }
-  for (const one of agents.values()) {
-    if (!alive.has(one.id) && isLive(one.state)) one.state = endOf(one.id)
-  }
-
-  return { nextNumber, tasks, agents: [...agents.values()] }
-}
-
-/** What a new conversation keeps: the agents still alive and their tasks. */
-export const onlyLive = (board: Board): Board => {
-  const agents = board.agents.filter(one => isLive(one.state))
+  const kept = [...agents.values()]
 
   return {
-    nextNumber: board.nextNumber,
-    tasks: board.tasks.filter(task => agents.some(one => one.task === task.number)),
-    agents,
+    nextNumber,
+    // A task its last agent just left for another is over too.
+    tasks: tasks.filter(task => kept.some(one => one.task === task.number)),
+    agents: kept,
   }
 }
 
-const ORDER = ['Working', 'Waiting', 'Failed', 'Done']
-
-/** The cards in the order they are shown, and the agents between tasks. */
-export const cardsOf = (board: Board): { cards: Card[]; idle: BoardAgent[] } => {
+/** The cards of the agents in `running`: those at work first, then the oldest. */
+export const cardsOf = (board: Board, running: ReadonlySet<string>): Card[] => {
   const names = namesOf(board.tasks)
   const cards = board.tasks.flatMap((task): Card[] => {
     const agents = board.agents
-      .filter(one => one.task === task.number && one.state !== 'idle')
+      .filter(one => one.task === task.number && running.has(one.id))
       .sort((a, b) => a.letter - b.letter)
     if (agents.length === 0) return []
-    const has = (...states: AgentState[]) => agents.some(one => states.includes(one.state))
-    const status = has('working')
-      ? 'Working'
-      : has('waiting')
-        ? 'Waiting'
-        : has('failed', 'stopped')
-          ? 'Failed'
-          : 'Done'
+    const status = agents.some(one => one.state === 'working') ? 'Working' : 'Waiting'
 
     return [{ number: task.number, name: names.get(task.number)!, status, agents }]
   })
-  cards.sort(
-    (a, b) => ORDER.indexOf(a.status) - ORDER.indexOf(b.status) || a.number - b.number,
-  )
+  const rank = (card: Card) => (card.status === 'Working' ? 0 : 1)
 
-  return { cards, idle: board.agents.filter(one => one.state === 'idle') }
+  return cards.sort((a, b) => rank(a) - rank(b) || a.number - b.number)
 }
