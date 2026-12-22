@@ -1,7 +1,9 @@
 import { atom, read, update } from 'claude-code'
 import type { AgentInfo, EngineInterface, Register } from 'claude-code'
 
-import type { Group, Pool, Row } from '../types'
+import type { AgentState, Board, Group, Pool, Row, Tab } from '../types'
+import { advance, cardsOf, letterOf, NO_TASKS, onlyLive, taskInMessage } from './tasks'
+import type { Seen } from './tasks'
 
 type Task = { id: string; label: string }
 type Launch = {
@@ -11,7 +13,14 @@ type Launch = {
   /** Set where the engine's list has no start time that fits. */
   startedAt?: number
   isWorkflow: boolean
+  /** The name of the workflow that launched it. */
+  run?: string
+  /** Launched with no description of its own. */
+  isUnlabeled?: boolean
 }
+
+// One look at the engine, which both views are drawn from.
+type Snapshot = { pool: Pool; seen: Seen[]; endOf: (id: string) => AgentState }
 
 // The size of the pool until /agent-pool limit <number> sets another. Yellow
 // starts at 80% of it, red at all of it.
@@ -25,6 +34,8 @@ const TICK_MS = 1000
 const GRACE_MS = 4000
 // How often the count of workflow agents is held up to the engine's record.
 const CHECK_MS = 15_000
+// The most agent lines the AgentList draws at once.
+const MAX_AGENT_LINES = 200
 
 const UNTIED: Task = { id: 'untied', label: 'Not tied to a request' }
 // Turns these start were not asked for by a person.
@@ -36,6 +47,27 @@ const pool = atom({ plugin: 'agent-pool', key: 'pool' } as const, EMPTY, {
 })
 const isShown = atom({ plugin: 'agent-pool', key: 'isShown' } as const, true)
 const limitOf = atom({ plugin: 'agent-pool', key: 'limit' } as const, DEFAULT_LIMIT)
+
+const boardOf = atom({ plugin: 'agent-pool', key: 'board' } as const, NO_TASKS, {
+  shape: 'board-1',
+})
+const tabOf = atom({ plugin: 'agent-pool', key: 'tab' } as const, 'pool')
+const closedOf = atom({ plugin: 'agent-pool', key: 'closed' } as const, [])
+
+const STATE_TEXT = {
+  working: 'Working',
+  waiting: 'Waiting',
+  idle: 'Idle',
+  failed: 'Failed',
+  stopped: 'Failed (stopped)',
+  done: 'Done',
+} as const
+const STATUS_COLOR = {
+  Working: 'success',
+  Waiting: 'warning',
+  Failed: 'error',
+  Done: undefined,
+} as const
 
 const isLimit = (value: number) => Number.isInteger(value) && value > 0
 
@@ -67,6 +99,10 @@ const automaticTexts = new Set<string>()
 const ended = new Set<string>()
 const asked = new Set<string>()
 const settled = new Map<string, number>()
+// How each run that ended did, and the new task each agent was handed.
+const ends = new Map<string, AgentState>()
+const moves = new Map<string, string>()
+let isCleared = false
 let checkAt = 0
 let currentTask = UNTIED
 
@@ -75,7 +111,7 @@ let lookUntil = 0
 let isLooking = false
 let isStale = false
 
-const collect = async ($: EngineInterface, now: number): Promise<Pool> => {
+const collect = async ($: EngineInterface, now: number): Promise<Snapshot> => {
   const list = await $.agent.list()
   const known = new Map<string, AgentInfo>(list.map(one => [one.id, one]))
   const parentOf = (id: string) =>
@@ -135,7 +171,44 @@ const collect = async ($: EngineInterface, now: number): Promise<Pool> => {
     groups.set(id, group)
   }
 
-  return { count: rows.length, groups: [...groups.values()], now }
+  const seen = rows.map((row): Seen => {
+    const launch = launches.get(row.id)
+    const one = known.get(row.id)
+    const isUnlabeled = one ? !one.description : launch?.isUnlabeled === true
+
+    return {
+      id: row.id,
+      label: isUnlabeled ? '' : row.description,
+      run: launch?.run,
+      parentId: parentOf(row.id),
+      startedAt: row.startedAt,
+      state: row.isWaiting ? 'waiting' : 'working',
+    }
+  })
+  for (const one of list) {
+    if (one.status !== 'idle') continue
+    seen.push({
+      id: one.id,
+      label: one.description,
+      parentId: parentOf(one.id),
+      startedAt: one.startTime,
+      state: 'idle',
+    })
+  }
+  const endOf = (id: string): AgentState => {
+    const status = known.get(id)?.status
+    if (status === 'completed') return 'done'
+    if (status === 'failed') return 'failed'
+    if (status === 'pending') return 'waiting'
+
+    return status === 'killed' ? 'stopped' : (ends.get(id) ?? 'stopped')
+  }
+
+  return {
+    pool: { count: rows.length, groups: [...groups.values()], now },
+    seen,
+    endOf,
+  }
 }
 
 // The session's own folder, where the engine files each workflow's agents.
@@ -154,6 +227,12 @@ const taskOfRun = async ($: EngineInterface, runId: string): Promise<Task> => {
     label: file ? `Workflow: ${file.slice(0, -runId.length - 4)}` : 'Workflow',
   }
 }
+
+// "Workflow: deep-audit" as the name of a task: "deep audit".
+const runName = (task: Task | undefined): string | undefined =>
+  task?.label.startsWith('Workflow: ')
+    ? task.label.slice(10).replace(/[-_]+/g, ' ')
+    : undefined
 
 type Entry = { type: string; agentId?: string; key?: string; label?: string }
 
@@ -217,21 +296,38 @@ const reconcile = async ($: EngineInterface): Promise<void> => {
         lastOf.get(key) !== id ||
         (overAt !== undefined && overAt >= startedAt)
       if (isOver) {
-        if (launches.get(id)?.isWorkflow) loops.delete(id)
+        if (launches.get(id)?.isWorkflow) {
+          loops.delete(id)
+          if (!ends.has(id)) ends.set(id, done.has(id) ? 'done' : 'stopped')
+        }
         continue
       }
       isLive = true
       if (ended.has(id) || loops.has(id) || startedAt < since) continue
       if (!launches.has(id)) {
+        const task = await taskOfRun($, run.name)
         launches.set(id, {
-          task: await taskOfRun($, run.name),
+          task,
           description: label || 'Workflow agent',
           isWorkflow: true,
+          run: runName(task),
+          isUnlabeled: !label,
         })
       }
       if (!ended.has(id)) loops.set(id, startedAt)
     }
     if (overAt !== undefined && !isLive) settled.set(run.name, overAt)
+  }
+}
+
+// Keeps the AgentList's tasks in step with the look the pool was drawn from.
+const track = async ($: EngineInterface, { seen, endOf }: Snapshot): Promise<void> => {
+  const last = await read($, boardOf)
+  const next = advance(isCleared ? onlyLive(last) : last, seen, endOf, moves)
+  isCleared = false
+  for (const { id } of next.agents) moves.delete(id)
+  if (JSON.stringify(next) !== JSON.stringify(last)) {
+    await update($, boardOf, () => next)
   }
 }
 
@@ -252,11 +348,13 @@ const look = async ($: EngineInterface): Promise<void> => {
         checkAt = now + CHECK_MS
         await reconcile($).catch(() => {})
       }
-      const next = await collect($, now)
+      const snapshot = await collect($, now)
+      const next = snapshot.pool
       const last = await read($, pool)
       if (next.count > 0 || last.count > 0) {
         await update($, pool, () => next)
       }
+      await track($, snapshot)
       if (next.count === 0 && now >= lookUntil) {
         timer?.cancel()
         timer = undefined
@@ -296,6 +394,8 @@ const adopt = async ($: EngineInterface, id: string): Promise<void> => {
       task,
       description: meta.description || 'Workflow agent',
       isWorkflow: true,
+      run: runName(task),
+      isUnlabeled: !meta.description,
     })
     if (!loops.has(id)) loops.set(id, found.mtimeMs)
     await wake($)
@@ -303,6 +403,12 @@ const adopt = async ($: EngineInterface, id: string): Promise<void> => {
     return
   }
 }
+// Shows a view and has the next session open on it.
+const openTab = async ($: EngineInterface, tab: Tab): Promise<void> => {
+  await update($, tabOf, () => tab)
+  await $.store.set('tab', tab)
+}
+
 const adoptSoon = ($: EngineInterface, id: string) =>
   void adopt($, id).catch(() => {})
 
@@ -318,6 +424,8 @@ export const register: Register = on => {
     await update($, isShown, () => !isOff)
     const limit = Number(await $.store.get('limit'))
     await update($, limitOf, () => (isLimit(limit) ? limit : DEFAULT_LIMIT))
+    const tab = await $.store.get('tab')
+    await update($, tabOf, () => (tab === 'list' ? 'list' : 'pool'))
     await update($, pool, () => EMPTY)
     wakeSoon($)
 
@@ -328,6 +436,7 @@ export const register: Register = on => {
     const ended = await next(e)
     if (e.reason === 'clear') {
       currentTask = UNTIED
+      isCleared = true
       wakeSoon($)
     }
 
@@ -370,6 +479,7 @@ export const register: Register = on => {
   on('turn.start', async ($, e, next) => {
     if (e.agentId !== undefined) {
       ended.delete(e.agentId)
+      ends.delete(e.agentId)
       loops.set(e.agentId, await $.clock.now())
       adoptSoon($, e.agentId)
       wakeSoon($)
@@ -392,6 +502,10 @@ export const register: Register = on => {
     }
     loops.delete(e.agentId)
     ended.add(e.agentId)
+    ends.set(
+      e.agentId,
+      e.reason === 'answer' ? 'done' : e.reason === 'aborted' ? 'stopped' : 'failed',
+    )
     const done = await next(e)
     wakeSoon($)
 
@@ -406,6 +520,22 @@ export const register: Register = on => {
     return next(e)
   })
 
+  // An agent already launched is handed another task by a message that names it.
+  on('tool.call', { tool: 'SendMessage' }, async ($, e, next) => {
+    const sent = await next(e)
+    if (sent.deny !== undefined || sent.isError) return sent
+    const label = taskInMessage(String(e.message ?? ''), await read($, boardOf))
+    const agent = (await $.agent.list()).find(
+      one => one.id === e.to || one.name === e.to,
+    )
+    if (label !== undefined && agent !== undefined) {
+      moves.set(agent.id, label)
+      wakeSoon($)
+    }
+
+    return sent
+  })
+
   on('tool.call', ($, e, next) => {
     if (e.agentId !== undefined) adoptSoon($, e.agentId)
 
@@ -415,10 +545,10 @@ export const register: Register = on => {
   on('agent.spawn', async ($, e, next) => {
     const call = e.workflow ? workflowCalls.get(e.tool_use_id) : undefined
     const asker = e.workflow ? (call?.task ?? UNTIED) : currentTask
-    const task =
-      e.workflow && asker === UNTIED
-        ? await taskOfRun($, e.workflow.runId).catch(() => UNTIED)
-        : asker
+    const run = e.workflow
+      ? await taskOfRun($, e.workflow.runId).catch(() => undefined)
+      : undefined
+    const task = asker === UNTIED ? (run ?? UNTIED) : asker
     const startedAt = e.resume ? await $.clock.now() : undefined
     const started = await next(e)
 
@@ -429,6 +559,8 @@ export const register: Register = on => {
         parentId: e.parentAgentId ?? call?.parentId,
         startedAt,
         isWorkflow: e.workflow !== undefined,
+        run: runName(run),
+        isUnlabeled: !e.description,
       })
       wakeSoon($)
     }
@@ -441,12 +573,13 @@ export const register: Register = on => {
       return next(e)
     }
     const { count, groups, now } = await read($, pool)
-    const { Box, Text } = $.ui.resolve(e)
+    const { Box, Button, Text } = $.ui.resolve(e)
     const limit = await read($, limitOf)
     const warnAt = Math.ceil(limit * WARN_SHARE)
     const color = count >= limit ? 'error' : count >= warnAt ? 'warning' : undefined
+    const tab = await read($, tabOf)
 
-    return (
+    const poolView = (
       <Box flexDirection="column">
         <Text color={color} weight="semibold" tabular wrap="truncate">
           {`AGENT POOL: ${count}/${limit} in use | ${Math.max(0, limit - count)} free`}
@@ -463,6 +596,108 @@ export const register: Register = on => {
               ))}
             </Box>
           ))}
+      </Box>
+    )
+    if (e.props.hasSurvey) return poolView
+
+    const tabs = (
+      <Box gap="sm">
+        <Button
+          key="tab-pool"
+          label="Agent Pool"
+          variant={tab === 'pool' ? 'primary' : 'secondary'}
+          onPress={() => openTab($, 'pool')}
+        />
+        <Button
+          key="tab-list"
+          label="AgentList"
+          variant={tab === 'list' ? 'primary' : 'secondary'}
+          onPress={() => openTab($, 'list')}
+        />
+      </Box>
+    )
+    if (tab === 'pool') {
+      return (
+        <Box flexDirection="column" gap="xs">
+          {tabs}
+          {poolView}
+        </Box>
+      )
+    }
+
+    const { cards, idle } = cardsOf(await read($, boardOf))
+    const closed = await read($, closedOf)
+    const active = cards.filter(
+      card => card.status === 'Working' || card.status === 'Waiting',
+    ).length
+    const waiting = groups.flatMap(group => group.rows).filter(row => row.isWaiting).length
+    const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`
+
+    // A drawing past the surface's limits is not shown at all, so a very long
+    // list stops short and says so.
+    let room = MAX_AGENT_LINES
+    const agentLine = (key: string, name: string, state: AgentState) => (
+      <Box key={key} paddingLeft={3}>
+        <Box flexShrink={1} minWidth={0}>
+          <Text dimColor wrap="truncate">{name}</Text>
+        </Box>
+        <Box flexShrink={0}>
+          <Text dimColor>{`\u00a0· ${STATE_TEXT[state]}`}</Text>
+        </Box>
+      </Box>
+    )
+
+    return (
+      <Box flexDirection="column" gap="xs">
+        {tabs}
+        <Text color={color} weight="semibold" tabular wrap="truncate">
+          {`${plural(active, 'active task')} | ${plural(count, 'agent')} working${waiting > 0 ? ` (${waiting} waiting)` : ''}`}
+        </Text>
+        {count === 0 && idle.length === 0 && <Text dimColor>No agents running</Text>}
+        {cards.map(card => {
+          const isOpen = !closed.includes(card.number)
+          const shown = isOpen ? card.agents.slice(0, room) : []
+          room -= shown.length
+          const title = `#${card.number}\u00a0 Task: ${card.name}`
+          const assigned = `Agents assigned: ${new Set(card.agents.map(one => one.id)).size}`
+
+          return (
+            <Box flexDirection="column">
+              <Button
+                key={`task-${card.number}`}
+                plain
+                label={`${title}, ${assigned}, Status: ${card.status}, ${isOpen ? 'expanded' : 'collapsed'}`}
+                onPress={() =>
+                  update($, closedOf, list =>
+                    list.includes(card.number)
+                      ? list.filter(one => one !== card.number)
+                      : [...list, card.number],
+                  )
+                }
+              >
+                <Box flexDirection="column">
+                  <Text wrap="truncate">{`${isOpen ? '▾' : '▸'} ${title}`}</Text>
+                  <Text dimColor tabular wrap="truncate">{assigned}</Text>
+                  <Text color={STATUS_COLOR[card.status]} dimColor={card.status === 'Done'}>
+                    {`Status: ${card.status}`}
+                  </Text>
+                </Box>
+              </Button>
+              {shown.map(one =>
+                agentLine(one.id, `- Agent ${letterOf(one.letter)}: ${one.doing}`, one.state),
+              )}
+              {isOpen && shown.length < card.agents.length && (
+                <Text dimColor>{`   ${card.agents.length - shown.length} more not shown`}</Text>
+              )}
+            </Box>
+          )
+        })}
+        {idle.length > 0 && (
+          <Box flexDirection="column">
+            <Text>{`Idle (${idle.length})`}</Text>
+            {idle.map(one => agentLine(one.id, `- ${one.doing}`, one.state))}
+          </Box>
+        )}
       </Box>
     )
   })

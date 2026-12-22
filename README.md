@@ -1,6 +1,6 @@
 # agent-pool
 
-A Claude Code mod that keeps a live count of running agents above the message box.
+A Claude Code mod that keeps a live count of running agents above the message box, with a second tab that lists what each agent is working on.
 
 ```
 AGENT POOL: 3/50 in use | 47 free
@@ -12,6 +12,29 @@ Workflow: deep-audit (1)
 ```
 
 It updates by itself as agents start, finish, fail or are stopped. It turns yellow at 80% of the limit and red when the limit is reached. It only displays the count and never blocks or stops an agent.
+
+## The AgentList tab
+
+Two buttons above the counter switch between **Agent Pool** and **AgentList**. The last one you used is remembered.
+
+```
+2 active tasks | 3 agents working
+▾ #1  Task: Landscaping
+Agents assigned: 2
+Status: Working
+   - Agent A: placing trees · Working
+   - Agent B: shaping terrain · Working
+▾ #2  Task: Lighting
+Agents assigned: 1
+Status: Working
+   - Agent A: street lamps · Working
+```
+
+- Click a card to fold or unfold its agents.
+- Tasks come from the agents' labels. The part before a colon is the task, so `Landscaping: placing trees` and `Landscaping: shaping terrain` share a card. A label that starts with a step, such as `review:login`, goes under its workflow's name.
+- Agents doing the same job under unrelated labels get separate cards.
+- An agent moves to another task when Claude sends it a message whose first line names one: `Lighting: porch lights` for a task already listed, or `Task: lighting` for any.
+- Finished agents stay listed as Done, and stopped ones as "Failed (stopped)". Neither counts as working.
 
 ## Install
 
@@ -35,8 +58,8 @@ claude plugin install agent-pool --marketplace zerologyontop1-rgb/agentpool
 
 | Command | What it does |
 | --- | --- |
-| `/agent-pool off` | Hides the counter, in new sessions too |
-| `/agent-pool on` | Brings it back |
+| `/agent-pool off` | Hides both tabs, in new sessions too |
+| `/agent-pool on` | Brings them back |
 | `/agent-pool limit 60` | Changes the limit (50 to start with) |
 
 ## What it counts

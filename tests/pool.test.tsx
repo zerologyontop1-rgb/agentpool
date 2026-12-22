@@ -58,7 +58,11 @@ const engine = async ($: any, on: any, stored: Record<string, unknown> = {}) => 
     if (!more.workflow) {
       world.agents = [
         ...world.agents,
-        agent(id, { startTime: clock.now(), parentId: more.parentAgentId }),
+        agent(id, {
+          startTime: clock.now(),
+          parentId: more.parentAgentId,
+          description: more.description ?? `job ${id}`,
+        }),
       ]
     }
     await $.agent.spawn({
@@ -81,13 +85,60 @@ const engine = async ($: any, on: any, stored: Record<string, unknown> = {}) => 
       await $.turn.complete({
         turnId: `r-${id}`, agentId: id, answer: '', durationMs: 1,
         isAborted: status === 'killed',
-        reason: status === 'killed' ? 'aborted' : 'answered',
+        reason: status === 'killed' ? 'aborted' : status === 'failed' ? 'error' : 'answer',
       })
     }
     await clock.settle()
   }
 
   return { world, clock, ui, lines, main, ask, spawn, end }
+}
+
+// The engine's record of one workflow run, which the test changes.
+const record = (on: any) => {
+  const run = {
+    processStart: 1000,
+    overAt: undefined as number | undefined,
+    agents: {} as Record<string, number>,
+    lines: [] as object[],
+  }
+  const base = '/c/projects/p/s1'
+  const at = (path: string) => path.replace(/\\/g, '/').replace(/^[A-Z]:/i, '')
+  const file = (name: string, mtimeMs = 0) => ({ name, kind: 'file', size: 1, mtimeMs, isLink: false })
+  on('session.info', () => ({ value: { transcriptPath: `${base}.jsonl` } }))
+  on('fs.list', (_: any, e: any) => {
+    const path = at(e.path)
+    if (path === '/c/sessions') return { value: [file('1.json')] }
+    if (path === `${base}/subagents/workflows`) return { value: [{ ...file('wf_1'), kind: 'dir' }] }
+    if (path === `${base}/subagents/workflows/wf_1`) {
+      return { value: Object.entries(run.agents).map(([id, t]) => file(`agent-${id}.meta.json`, t)) }
+    }
+    if (path === `${base}/workflows`) {
+      return { value: run.overAt === undefined ? [] : [file('wf_1.json', run.overAt)] }
+    }
+    if (path === `${base}/workflows/scripts`) return { value: [file('nightly-check-wf_1.js')] }
+
+    return { deny: 'missing' }
+  })
+  on('fs.stat', () => ({ deny: 'missing' }))
+  on('fs.read', (_: any, e: any) => {
+    const path = at(e.path)
+    if (path === '/c/sessions/1.json') {
+      return { value: JSON.stringify({ sessionId: 's1', startedAt: run.processStart }) }
+    }
+    if (path.endsWith('/wf_1/journal.jsonl')) {
+      return { value: run.lines.map(l => JSON.stringify(l)).join('\n') + '\n' }
+    }
+
+    return { deny: 'missing' }
+  })
+  const started = (id: string, t: number, key = id, label = `job ${id}`) => {
+    run.agents[id] = t
+    run.lines.push({ type: 'started', key, agentId: id, label })
+  }
+  const result = (id: string) => run.lines.push({ type: 'result', key: id, agentId: id })
+
+  return { run, started, result }
 }
 
 describe('agent pool', () => {
@@ -154,7 +205,7 @@ describe('agent pool', () => {
     await w.ask('one', 'Audit it')
     await $.tool.call({ tool: 'Workflow', tool_use_id: 'wf' } as any)
     await $.turn.complete({
-      turnId: 'one', answer: '', durationMs: 1, isAborted: false, reason: 'answered',
+      turnId: 'one', answer: '', durationMs: 1, isAborted: false, reason: 'answer',
     } as any)
     await w.spawn('w1', { workflow: { runId: 'wf_1', agentIndex: 1 }, tool_use_id: 'wf' })
     expect((await w.lines()).slice(0, 2)).toEqual([
@@ -199,53 +250,6 @@ describe('agent pool', () => {
     await w.clock.settle()
     expect(await w.lines()).toEqual(['AGENT POOL: 0/50 in use | 50 free'])
   })
-
-  // The engine's record of one workflow run, which the test changes.
-  const record = (on: any) => {
-    const run = {
-      processStart: 1000,
-      overAt: undefined as number | undefined,
-      agents: {} as Record<string, number>,
-      lines: [] as object[],
-    }
-    const base = '/c/projects/p/s1'
-    const at = (path: string) => path.replace(/\\/g, '/').replace(/^[A-Z]:/i, '')
-    const file = (name: string, mtimeMs = 0) => ({ name, kind: 'file', size: 1, mtimeMs, isLink: false })
-    on('session.info', () => ({ value: { transcriptPath: `${base}.jsonl` } }))
-    on('fs.list', (_: any, e: any) => {
-      const path = at(e.path)
-      if (path === '/c/sessions') return { value: [file('1.json')] }
-      if (path === `${base}/subagents/workflows`) return { value: [{ ...file('wf_1'), kind: 'dir' }] }
-      if (path === `${base}/subagents/workflows/wf_1`) {
-        return { value: Object.entries(run.agents).map(([id, t]) => file(`agent-${id}.meta.json`, t)) }
-      }
-      if (path === `${base}/workflows`) {
-        return { value: run.overAt === undefined ? [] : [file('wf_1.json', run.overAt)] }
-      }
-      if (path === `${base}/workflows/scripts`) return { value: [file('nightly-check-wf_1.js')] }
-
-      return { deny: 'missing' }
-    })
-    on('fs.stat', () => ({ deny: 'missing' }))
-    on('fs.read', (_: any, e: any) => {
-      const path = at(e.path)
-      if (path === '/c/sessions/1.json') {
-        return { value: JSON.stringify({ sessionId: 's1', startedAt: run.processStart }) }
-      }
-      if (path.endsWith('/wf_1/journal.jsonl')) {
-        return { value: run.lines.map(l => JSON.stringify(l)).join('\n') + '\n' }
-      }
-
-      return { deny: 'missing' }
-    })
-    const started = (id: string, t: number, key = id) => {
-      run.agents[id] = t
-      run.lines.push({ type: 'started', key, agentId: id, label: `job ${id}` })
-    }
-    const result = (id: string) => run.lines.push({ type: 'result', key: id, agentId: id })
-
-    return { run, started, result }
-  }
 
   test('counts an agent in the middle of a long step from the moment it loads', async ($, on) => {
     const r = record(on)
@@ -364,5 +368,184 @@ describe('agent pool', () => {
   test('off is remembered by the next session', async ($, on) => {
     const w = await engine($, on, { isOff: true })
     expect(await w.main()).toBeUndefined()
+  })
+})
+
+describe('agent list', () => {
+  const LIST = { tab: 'list' }
+  const headOf = async (w: any) => (await w.lines()).filter((l: string) => !l.startsWith(' · '))
+
+  test('1. two agents on one task share a card', async ($, on) => {
+    const w = await engine($, on, LIST)
+    await w.spawn('a', { description: 'Landscaping: placing trees' })
+    await w.spawn('b', { description: 'landscaping: shaping terrain' })
+    expect(await w.lines()).toEqual([
+      '1 active task | 2 agents working',
+      '▾ #1  Task: Landscaping',
+      'Agents assigned: 2',
+      'Status: Working',
+      '- Agent A: placing trees',
+      ' · Working',
+      '- Agent B: shaping terrain',
+      ' · Working',
+    ])
+  })
+
+  test('2. similar but different tasks get two names and numbers', async ($, on) => {
+    const w = await engine($, on, LIST)
+    await w.spawn('a', { description: 'Landscaping the front yard' })
+    await w.spawn('b', { description: 'Landscaping the back yard' })
+    const titles = (await w.lines()).filter((l: string) => l.includes('Task:'))
+    expect(titles).toEqual(['▾ #1  Task: Landscaping the front yard', '▾ #2  Task: Landscaping the back yard'])
+  })
+
+  test('long names that would be cut to the same words say what differs', async ($, on) => {
+    const w = await engine($, on, LIST)
+    await w.spawn('a', { description: 'Fix the login page on mobile' })
+    await w.spawn('b', { description: 'Fix the login page on desktop' })
+    await w.spawn('c', { description: 'Plan A' })
+    const titles = (await w.lines()).filter((l: string) => l.includes('Task:'))
+    expect(titles).toEqual([
+      '▾ #1  Task: Fix login: mobile', '▾ #2  Task: Fix login: desktop', '▾ #3  Task: Plan A',
+    ])
+  })
+
+  test('3. an agent that switches tasks moves, and both counts follow', async ($, on) => {
+    const w = await engine($, on, LIST)
+    await w.spawn('a', { description: 'Landscaping: placing trees' })
+    await w.spawn('b', { description: 'Landscaping: shaping terrain' })
+    await w.spawn('c', { description: 'Lighting: street lamps' })
+    await $.tool.call({
+      tool: 'SendMessage', tool_use_id: 'm', to: 'b', message: 'Lighting: porch lights',
+    } as any)
+    await w.clock.settle()
+    expect(await headOf(w)).toEqual([
+      '2 active tasks | 3 agents working',
+      '▾ #1  Task: Landscaping',
+      'Agents assigned: 1',
+      'Status: Working',
+      '- Agent A: placing trees',
+      '▾ #2  Task: Lighting',
+      'Agents assigned: 2',
+      'Status: Working',
+      '- Agent A: street lamps',
+      '- Agent B: porch lights',
+    ])
+  })
+
+  test('4. a finished and a failed agent change status and stop counting', async ($, on) => {
+    const w = await engine($, on, LIST)
+    await w.spawn('a', { description: 'Alpha: one' })
+    await w.spawn('b', { description: 'Beta: one' })
+    await w.spawn('c', { description: 'Gamma: one' })
+    await w.end('a')
+    await w.end('b', 'failed')
+    const all = await headOf(w)
+    expect(all[0]).toBe('1 active task | 1 agent working')
+    // Working, then Failed, then Done.
+    expect(all.filter((l: string) => /Task:|Status:/.test(l))).toEqual([
+      '▾ #3  Task: Gamma', 'Status: Working',
+      '▾ #2  Task: Beta', 'Status: Failed',
+      '▾ #1  Task: Alpha', 'Status: Done',
+    ])
+    await w.end('c', 'killed', false)
+    await w.clock.advance(1000)
+    expect((await w.lines()).join('|')).toContain('Failed (stopped)')
+  })
+
+  test('5. no agents shows the empty message', async ($, on) => {
+    const w = await engine($, on, LIST)
+    expect(await w.lines()).toEqual(['0 active tasks | 0 agents working', 'No agents running'])
+  })
+
+  test('6. tabs switch back and forth, and the pool is as it was', async ($, on) => {
+    const w = await engine($, on)
+    await w.ask('one', 'Fix the login page')
+    await w.spawn('a')
+    const before = await w.lines()
+    expect(before[0]).toBe('AGENT POOL: 1/50 in use | 49 free')
+    for (let i = 0; i < 3; i++) {
+      await w.ui.press({ key: 'tab-list' })
+      expect((await w.lines())[0]).toBe('1 active task | 1 agent working')
+      expect((await w.ui.find({ type: 'Button', key: 'tab-list' }) as any).props.variant).toBe('primary')
+      await w.ui.press({ key: 'tab-pool' })
+      expect(await w.lines()).toEqual(before)
+    }
+  })
+
+  test('a click folds a card and another opens it', async ($, on) => {
+    const w = await engine($, on, LIST)
+    await w.spawn('a', { description: 'Alpha: one' })
+    await w.ui.press({ key: 'task-1' })
+    expect((await w.lines()).join('|')).toContain('▸ #1')
+    expect((await w.lines()).join('|')).not.toContain('Agent A')
+    await w.ui.press({ key: 'task-1' })
+    expect((await w.lines()).join('|')).toContain('Agent A')
+  })
+
+  test('numbers are not reused, and undescribed agents are numbered', async ($, on) => {
+    const w = await engine($, on, LIST)
+    await w.spawn('a', { description: 'Alpha: one' })
+    await w.end('a')
+    await w.spawn('w1', { description: '', workflow: { runId: 'wf_1', agentIndex: 1 } })
+    await w.spawn('b', { description: 'Alpha: two' })
+    const all = (await w.lines()).join('|')
+    expect(all).toContain('#2  Task: Unlabeled task 2')
+    expect(all).toContain('#1  Task: Alpha')
+    expect(all).not.toContain('#3')
+  })
+
+  test('workflow agents get cards from their labels, or their workflow', async ($, on) => {
+    const r = record(on)
+    r.started('a', 2000, 'a', 'header:do')
+    r.started('b', 2001, 'b', 'footer:do')
+    r.started('c', 2002, 'c', 'header:check')
+    r.started('d', 2003, 'd', 'review:login')
+    const w = await engine($, on, LIST)
+    r.result('a')
+    r.result('b')
+    await w.clock.advance(16_000)
+    const all = await headOf(w)
+    expect(all[0]).toBe('2 active tasks | 2 agents working')
+    expect(all.slice(1)).toEqual([
+      '▾ #1  Task: Header', 'Agents assigned: 2', 'Status: Working',
+      '- Agent A: do', '- Agent B: check',
+      '▾ #3  Task: Nightly check', 'Agents assigned: 1', 'Status: Working',
+      '- Agent A: review:login',
+      '▾ #2  Task: Footer', 'Agents assigned: 1', 'Status: Done', '- Agent A: do',
+    ])
+    await w.ui.press({ key: 'tab-pool' })
+    expect((await w.main())?.text).toContain('2/50')
+  })
+
+  test('idle agents go to the bottom and are not counted', async ($, on) => {
+    const w = await engine($, on, LIST)
+    await w.spawn('a', { description: 'Alpha: one' })
+    w.world.agents = [...w.world.agents, agent('i', { status: 'idle' })]
+    await w.clock.advance(1000)
+    expect((await w.lines()).slice(-3)).toEqual(['Idle (1)', '- job i', ' · Idle'])
+    expect((await w.lines())[0]).toBe('1 active task | 1 agent working')
+  })
+
+  test('the last tab is remembered and draws on every surface', async ($, on) => {
+    const w = await engine($, on, LIST)
+    await w.spawn('a', { description: 'Alpha: one' })
+    for (const surface of ['terminal', 'vscode', 'mobile'] as const) {
+      const ui = await $.ui.mount({ ...BAND, requestId: surface, surface })
+      expect(await ui.find({ type: 'Text', text: /1 active task/ })).toBeDefined()
+      await ui.unmount()
+    }
+  })
+
+  test('200 agents still draw, and both views agree on the count', async ($, on) => {
+    const w = await engine($, on, LIST)
+    w.world.agents = Array.from({ length: 230 }, (_, i) => agent(`n${i}`, { description: `Alpha: part ${i}` }))
+    await $.turn.start({ turnId: 'x', text: '', agentId: 'n0' })
+    await w.clock.settle()
+    const all = await w.lines()
+    expect(all[0]).toBe('1 active task | 230 agents working')
+    expect(all.at(-1)).toContain('30 more not shown')
+    await w.ui.press({ key: 'tab-pool' })
+    expect((await w.main())?.text).toContain('230/50')
   })
 })
