@@ -1,0 +1,6 @@
+{
+  "name": "agent-pool",
+  "version": "0.1.3",
+  "description": "A live count of running agents, always shown above the prompt",
+  "types": "./types/index.d.ts"
+}

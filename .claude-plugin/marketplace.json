@@ -1,0 +1,5 @@
+{
+  "name": "agentpool",
+  "owner": { "name": "zerologyontop1-rgb" },
+  "plugins": [{ "name": "agent-pool", "source": "./" }]
+}

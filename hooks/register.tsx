@@ -1,0 +1,469 @@
+import { atom, read, update } from 'claude-code'
+import type { AgentInfo, EngineInterface, Register } from 'claude-code'
+
+import type { Group, Pool, Row } from '../types'
+
+type Task = { id: string; label: string }
+type Launch = {
+  task: Task
+  description: string
+  parentId?: string
+  /** Set where the engine's list has no start time that fits. */
+  startedAt?: number
+  isWorkflow: boolean
+}
+
+// The size of the pool until /agent-pool limit <number> sets another. Yellow
+// starts at 80% of it, red at all of it.
+const DEFAULT_LIMIT = 50
+const WARN_SHARE = 0.8
+
+// How often the elapsed times move while agents run.
+const TICK_MS = 1000
+// After an event, keep looking this long even at 0: the engine's list can
+// settle a moment after the event that announced the change.
+const GRACE_MS = 4000
+// How often the count of workflow agents is held up to the engine's record.
+const CHECK_MS = 15_000
+
+const UNTIED: Task = { id: 'untied', label: 'Not tied to a request' }
+// Turns these start were not asked for by a person.
+const AUTOMATIC = new Set(['task-notification', 'observer'])
+
+const EMPTY: Pool = { count: 0, groups: [], now: 0 }
+const pool = atom({ plugin: 'agent-pool', key: 'pool' } as const, EMPTY, {
+  shape: 'pool-1',
+})
+const isShown = atom({ plugin: 'agent-pool', key: 'isShown' } as const, true)
+const limitOf = atom({ plugin: 'agent-pool', key: 'limit' } as const, DEFAULT_LIMIT)
+
+const isLimit = (value: number) => Number.isInteger(value) && value > 0
+
+const labelOf = (text: string): string => {
+  const words = text
+    .replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, ' ')
+    .replace(/<\/?[a-z][^>]*>/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+
+  return words.length > 60 ? `${words.slice(0, 59).trimEnd()}…` : words
+}
+
+const elapsed = (ms: number): string => {
+  const all = Math.max(0, Math.floor(ms / 1000))
+  const two = (n: number) => String(n).padStart(2, '0')
+  const [h, m, s] = [Math.floor(all / 3600), Math.floor(all / 60) % 60, all % 60]
+
+  if (h > 0) return `${h}h ${two(m)}m`
+
+  return m > 0 ? `${m}m ${two(s)}s` : `${s}s`
+}
+
+// What the events said. The count itself comes from the engine, below.
+const launches = new Map<string, Launch>()
+const workflowCalls = new Map<string, { task: Task; parentId?: string }>()
+const loops = new Map<string, number>()
+const automaticTexts = new Set<string>()
+const ended = new Set<string>()
+const asked = new Set<string>()
+const settled = new Map<string, number>()
+let checkAt = 0
+let currentTask = UNTIED
+
+let timer: { cancel: () => void } | undefined
+let lookUntil = 0
+let isLooking = false
+let isStale = false
+
+const collect = async ($: EngineInterface, now: number): Promise<Pool> => {
+  const list = await $.agent.list()
+  const known = new Map<string, AgentInfo>(list.map(one => [one.id, one]))
+  const parentOf = (id: string) =>
+    known.get(id)?.parentId ?? launches.get(id)?.parentId
+
+  // From the agent up to the one the main conversation launched.
+  const line = (id: string): string[] => {
+    const ids = [id]
+    for (let up = parentOf(id); up && !ids.includes(up); up = parentOf(up)) {
+      ids.push(up)
+    }
+
+    return ids
+  }
+
+  const rows: Row[] = []
+  for (const one of list) {
+    if (one.status !== 'running' && one.status !== 'waiting') continue
+    rows.push({
+      id: one.id,
+      description: one.description || one.type,
+      startedAt: launches.get(one.id)?.startedAt ?? one.startTime,
+      isWaiting: one.status === 'waiting',
+      depth: line(one.id).length - 1,
+    })
+  }
+  // The engine's list leaves a workflow's agents out: for those, a loop that
+  // started and has not ended is a running agent.
+  for (const [id, startedAt] of loops) {
+    const launch = launches.get(id)
+    if (!launch?.isWorkflow || known.has(id)) continue
+    rows.push({
+      id,
+      description: launch.description,
+      startedAt,
+      isWaiting: false,
+      depth: line(id).length - 1,
+    })
+  }
+
+  // Children right under their parent, oldest first.
+  const start = new Map(rows.map(row => [row.id, row.startedAt]))
+  const place = (id: string) =>
+    line(id)
+      .reverse()
+      .map(up => `${String(start.get(up) ?? 0).padStart(15, '0')}${up}`)
+      .join('/')
+  const order = new Map(rows.map(row => [row.id, place(row.id)]))
+  rows.sort((a, b) => (order.get(a.id)! < order.get(b.id)! ? -1 : 1))
+
+  const groups = new Map<string, Group>()
+  for (const row of rows) {
+    const root = line(row.id).at(-1)!
+    const { id, label } = launches.get(root)?.task ?? UNTIED
+    const group = groups.get(id) ?? { id, label, rows: [] }
+    group.rows.push(row)
+    groups.set(id, group)
+  }
+
+  return { count: rows.length, groups: [...groups.values()], now }
+}
+
+// The session's own folder, where the engine files each workflow's agents.
+const sessionDir = async ($: EngineInterface): Promise<string> =>
+  (await $.session.info()).transcriptPath.replace(/\.jsonl$/, '')
+
+// A workflow run as a group of its own, named as its script file is.
+const taskOfRun = async ($: EngineInterface, runId: string): Promise<Task> => {
+  const files = await $.fs
+    .list(`${await sessionDir($)}/workflows/scripts`)
+    .catch(() => [])
+  const file = files.find(one => one.name.endsWith(`-${runId}.js`))?.name
+
+  return {
+    id: runId,
+    label: file ? `Workflow: ${file.slice(0, -runId.length - 4)}` : 'Workflow',
+  }
+}
+
+type Entry = { type: string; agentId?: string; key?: string; label?: string }
+
+// When this session's process started: what is older cannot be running in it.
+const processStart = async ($: EngineInterface, dir: string): Promise<number> => {
+  const [, config, id] = /^(.*)[\\/]projects[\\/].*[\\/]([^\\/]+)$/.exec(dir) ?? []
+  let latest = Infinity
+  for (const file of await $.fs.list(`${config}/sessions`)) {
+    if (!file.name.endsWith('.json')) continue
+    const text = await $.fs.read(`${config}/sessions/${file.name}`).catch(() => '{}')
+    const one = JSON.parse(text) as { sessionId?: string; startedAt?: number }
+    if (one.sessionId === id && one.startedAt !== undefined) {
+      latest = latest === Infinity ? one.startedAt : Math.max(latest, one.startedAt)
+    }
+  }
+
+  return latest
+}
+
+// Holds the workflow agents up to the engine's own record of each run: a line
+// as an agent starts and one as it ends, and a file beside it once the run is
+// over. Finds the ones no event told of, and drops any that ended unheard.
+const reconcile = async ($: EngineInterface): Promise<void> => {
+  const dir = await sessionDir($)
+  const runs = await $.fs.list(`${dir}/subagents/workflows`).catch(() => [])
+  if (runs.length === 0) return
+  const over = new Map(
+    (await $.fs.list(`${dir}/workflows`).catch(() => [])).map(
+      one => [one.name, one.mtimeMs] as const,
+    ),
+  )
+  const since = await processStart($, dir).catch(() => Infinity)
+
+  for (const run of runs) {
+    const overAt = over.get(`${run.name}.json`)
+    if (overAt !== undefined && settled.get(run.name) === overAt) continue
+    const folder = `${dir}/subagents/workflows/${run.name}`
+    const files = new Map(
+      (await $.fs.list(folder)).map(one => [one.name, one.mtimeMs] as const),
+    )
+    const text = await $.fs.read(`${folder}/journal.jsonl`).catch(() => '')
+    const entries: Entry[] = text
+      .split('\n')
+      .filter(line => line.startsWith('{') && line.endsWith('}'))
+      .map(line => JSON.parse(line))
+    const done = new Set<string | undefined>()
+    // A stalled agent is started again under another id: the last one counts.
+    const lastOf = new Map<string | undefined, string | undefined>()
+    for (const one of entries) {
+      if (one.type === 'started') lastOf.set(one.key, one.agentId)
+      else done.add(one.agentId)
+    }
+
+    let isLive = false
+    for (const { type, agentId: id, key, label } of entries) {
+      if (type !== 'started' || id === undefined) continue
+      const startedAt = files.get(`agent-${id}.meta.json`)
+      if (startedAt === undefined) continue
+      const isOver =
+        done.has(id) ||
+        lastOf.get(key) !== id ||
+        (overAt !== undefined && overAt >= startedAt)
+      if (isOver) {
+        if (launches.get(id)?.isWorkflow) loops.delete(id)
+        continue
+      }
+      isLive = true
+      if (ended.has(id) || loops.has(id) || startedAt < since) continue
+      if (!launches.has(id)) {
+        launches.set(id, {
+          task: await taskOfRun($, run.name),
+          description: label || 'Workflow agent',
+          isWorkflow: true,
+        })
+      }
+      if (!ended.has(id)) loops.set(id, startedAt)
+    }
+    if (overAt !== undefined && !isLive) settled.set(run.name, overAt)
+  }
+}
+
+// One look at a time, so an older answer never lands over a newer one.
+const look = async ($: EngineInterface): Promise<void> => {
+  if (isLooking) {
+    isStale = true
+
+    return
+  }
+  isLooking = true
+  try {
+    do {
+      isStale = false
+      const now = await $.clock.now()
+      const hasWorkflow = [...loops.keys()].some(id => launches.get(id)?.isWorkflow)
+      if (checkAt === 0 || (hasWorkflow && now >= checkAt)) {
+        checkAt = now + CHECK_MS
+        await reconcile($).catch(() => {})
+      }
+      const next = await collect($, now)
+      const last = await read($, pool)
+      if (next.count > 0 || last.count > 0) {
+        await update($, pool, () => next)
+      }
+      if (next.count === 0 && now >= lookUntil) {
+        timer?.cancel()
+        timer = undefined
+      }
+    } while (isStale)
+  } finally {
+    isLooking = false
+  }
+}
+
+// An agent started or ended: look now, and each second while any runs.
+const wake = async ($: EngineInterface): Promise<void> => {
+  lookUntil = (await $.clock.now()) + GRACE_MS
+  timer ??= $.clock.every(TICK_MS, () => void look($).catch(() => {}))
+  await look($)
+}
+const wakeSoon = ($: EngineInterface) => void wake($).catch(() => {})
+
+// An agent is at work whose launch was not heard: one a workflow started
+// before the counter loaded, or started again after a stall. The engine's
+// files say whether it is a workflow's; anything else is left out (the engine
+// runs side loops of its own that are no agents).
+const adopt = async ($: EngineInterface, id: string): Promise<void> => {
+  if (asked.has(id) || launches.has(id)) return
+  asked.add(id)
+  if ((await $.agent.list()).some(one => one.id === id)) return
+
+  const runs = `${await sessionDir($)}/subagents/workflows`
+  for (const run of await $.fs.list(runs).catch(() => [])) {
+    const file = `${runs}/${run.name}/agent-${id}.meta.json`
+    const found = await $.fs.stat(file).catch(() => undefined)
+    if (found === undefined) continue
+    const meta = JSON.parse(await $.fs.read(file)) as { description?: string }
+    const task = await taskOfRun($, run.name)
+    if (ended.has(id) || launches.has(id)) return
+    launches.set(id, {
+      task,
+      description: meta.description || 'Workflow agent',
+      isWorkflow: true,
+    })
+    if (!loops.has(id)) loops.set(id, found.mtimeMs)
+    await wake($)
+
+    return
+  }
+}
+const adoptSoon = ($: EngineInterface, id: string) =>
+  void adopt($, id).catch(() => {})
+
+export const register: Register = on => {
+  on('session.start', async ($, e, next) => {
+    await $.command.register({
+      name: 'agent-pool',
+      description: 'Agent counter: on, off, or limit <number>',
+      argumentHint: '[on|off|limit 50]',
+      immediate: true,
+    })
+    const isOff = (await $.store.get('isOff')) === true
+    await update($, isShown, () => !isOff)
+    const limit = Number(await $.store.get('limit'))
+    await update($, limitOf, () => (isLimit(limit) ? limit : DEFAULT_LIMIT))
+    await update($, pool, () => EMPTY)
+    wakeSoon($)
+
+    return next(e)
+  })
+
+  on('session.end', async ($, e, next) => {
+    const ended = await next(e)
+    if (e.reason === 'clear') {
+      currentTask = UNTIED
+      wakeSoon($)
+    }
+
+    return ended
+  })
+
+  on('command.run', { command: 'agent-pool' }, async ($, e) => {
+    const [word = '', value = ''] = e.args.trim().toLowerCase().split(/\s+/)
+
+    if (word === 'limit') {
+      const wanted = Number(value)
+      if (!isLimit(wanted)) {
+        const limit = await read($, limitOf)
+
+        return { text: `Agent limit is ${limit}. To change it, give a whole number: /agent-pool limit 50` }
+      }
+      await $.store.set('limit', wanted)
+      await update($, limitOf, () => wanted)
+
+      return { text: `Agent limit set to ${wanted}.` }
+    }
+    if (word !== '' && word !== 'on' && word !== 'off') {
+      return { text: 'Use /agent-pool on, /agent-pool off, or /agent-pool limit 50.' }
+    }
+
+    const show = word === '' ? !(await read($, isShown)) : word === 'on'
+    await $.store.set('isOff', !show)
+    await update($, isShown, () => show)
+
+    return { text: show ? 'Agent counter on.' : 'Agent counter off. /agent-pool on brings it back.' }
+  })
+
+  // Which request the main conversation is working on.
+  on('prompt.submit', ($, e, next) => {
+    if (AUTOMATIC.has(e.origin.kind)) automaticTexts.add(e.text)
+
+    return next(e)
+  })
+
+  on('turn.start', async ($, e, next) => {
+    if (e.agentId !== undefined) {
+      ended.delete(e.agentId)
+      loops.set(e.agentId, await $.clock.now())
+      adoptSoon($, e.agentId)
+      wakeSoon($)
+
+      return next(e)
+    }
+    const label = labelOf(e.text)
+    const isAutomatic =
+      automaticTexts.delete(e.text) || /^\s*<task-notification/.test(e.text)
+    currentTask = isAutomatic || label === '' ? UNTIED : { id: e.turnId, label }
+
+    return next(e)
+  })
+
+  on('turn.complete', async ($, e, next) => {
+    if (e.agentId === undefined) {
+      currentTask = UNTIED
+
+      return next(e)
+    }
+    loops.delete(e.agentId)
+    ended.add(e.agentId)
+    const done = await next(e)
+    wakeSoon($)
+
+    return done
+  })
+
+  // A workflow's agents start over time, in later turns too: they belong to
+  // the request that made the Workflow call.
+  on('tool.call', { tool: 'Workflow' }, ($, e, next) => {
+    workflowCalls.set(e.tool_use_id, { task: currentTask, parentId: e.agentId })
+
+    return next(e)
+  })
+
+  on('tool.call', ($, e, next) => {
+    if (e.agentId !== undefined) adoptSoon($, e.agentId)
+
+    return next(e)
+  })
+
+  on('agent.spawn', async ($, e, next) => {
+    const call = e.workflow ? workflowCalls.get(e.tool_use_id) : undefined
+    const asker = e.workflow ? (call?.task ?? UNTIED) : currentTask
+    const task =
+      e.workflow && asker === UNTIED
+        ? await taskOfRun($, e.workflow.runId).catch(() => UNTIED)
+        : asker
+    const startedAt = e.resume ? await $.clock.now() : undefined
+    const started = await next(e)
+
+    if (started.agentId !== undefined) {
+      launches.set(started.agentId, {
+        task,
+        description: e.description || e.subagentType,
+        parentId: e.parentAgentId ?? call?.parentId,
+        startedAt,
+        isWorkflow: e.workflow !== undefined,
+      })
+      wakeSoon($)
+    }
+
+    return started
+  })
+
+  on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
+    if (!(await read($, isShown))) {
+      return next(e)
+    }
+    const { count, groups, now } = await read($, pool)
+    const { Box, Text } = $.ui.resolve(e)
+    const limit = await read($, limitOf)
+    const warnAt = Math.ceil(limit * WARN_SHARE)
+    const color = count >= limit ? 'error' : count >= warnAt ? 'warning' : undefined
+
+    return (
+      <Box flexDirection="column">
+        <Text color={color} weight="semibold" tabular wrap="truncate">
+          {`AGENT POOL: ${count}/${limit} in use | ${Math.max(0, limit - count)} free`}
+        </Text>
+        {/* A survey shares the band: leave it the room. */}
+        {!e.props.hasSurvey &&
+          groups.map(group => (
+            <Box flexDirection="column">
+              <Text wrap="truncate">{`${group.label} (${group.rows.length})`}</Text>
+              {group.rows.map(row => (
+                <Text dimColor tabular wrap="truncate">
+                  {`${'\u00a0'.repeat(3 * (row.depth + 1))}${elapsed(now - row.startedAt)} · ${row.description}${row.isWaiting ? ' (waiting)' : ''}`}
+                </Text>
+              ))}
+            </Box>
+          ))}
+      </Box>
+    )
+  })
+}
