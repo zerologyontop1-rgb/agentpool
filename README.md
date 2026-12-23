@@ -40,8 +40,6 @@ Status: Working
 
 ## Install
 
-This repository is private, so you need to be invited to it on GitHub and signed in to GitHub on your computer (an SSH key, or `gh auth login` followed by `gh auth setup-git`).
-
 **In the Claude desktop app:** open Plugins, choose Add, then Add marketplace, and enter `zerologyontop1-rgb/agentpool`. Then choose Add plugin and pick `agent-pool`.
 
 **At the prompt of a Claude Code terminal session:**
